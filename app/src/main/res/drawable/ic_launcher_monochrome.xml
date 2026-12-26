@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Wi-Fi signal waves above D-pad -->
+    <path
+        android:pathData="M48,29 Q54,24 60,29"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M44,24.5 Q54,17.5 64,24.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round" />
+    <!-- Outer D-pad squircle -->
+    <path
+        android:pathData="M40,35 L68,35 Q76,35 76,43 L76,71 Q76,79 68,79 L40,79 Q32,79 32,71 L32,43 Q32,35 40,35 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2" />
+    <!-- Inner OK squircle -->
+    <path
+        android:pathData="M50,49 L58,49 Q62,49 62,53 L62,61 Q62,65 58,65 L50,65 Q46,65 46,61 L46,53 Q46,49 50,49 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.6" />
+    <!-- Directional chevrons -->
+    <path
+        android:pathData="M50,43.5 L54,39.5 L58,43.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M50,70.5 L54,74.5 L58,70.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M41.5,53 L37.5,57 L41.5,61"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M66.5,53 L70.5,57 L66.5,61"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

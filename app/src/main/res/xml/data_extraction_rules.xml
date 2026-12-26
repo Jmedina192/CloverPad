@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="." />
+        <!-- Keep TV pairing keys and pinned TLS fingerprints strictly on-device -->
+        <exclude domain="sharedpref" path="lg_webos_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="lg_webos_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

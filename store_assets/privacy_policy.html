@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloverPad — Privacy Policy</title>
+  <style>
+    :root {
+      --bg: #121417;
+      --surface: #1e2228;
+      --border: #333942;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      padding: 32px 18px 64px;
+    }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 32px 28px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 12px;
+    }
+    h1 { margin: 0 0 6px; font-size: 28px; }
+    .meta { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+    h2 {
+      font-size: 18px;
+      margin: 26px 0 8px;
+      color: var(--text);
+      border-top: 1px solid var(--border);
+      padding-top: 18px;
+    }
+    p, li { color: var(--muted); font-size: 15px; }
+    ul { padding-left: 20px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main>
+    <span class="badge">100% Local Wi-Fi • Zero Tracking</span>
+    <h1>Privacy Policy for CloverPad</h1>
+    <div class="meta">
+      Developer: FourLeafTime &nbsp;•&nbsp; Package: <code>com.fourleaftime.cloverpad</code> &nbsp;•&nbsp; Effective Date: December 25, 2026
+    </div>
+
+    <p>
+      CloverPad ("the App") is a local-network remote control application for compatible LG webOS and Android TV / Google TV devices. Your privacy is a core principle of CloverPad: <strong>the App does not collect, store, sell, or share any personal data.</strong>
+    </p>
+
+    <h2>1. No Data Collection or Third-Party Tracking</h2>
+    <ul>
+      <li>CloverPad operates entirely on your local Wi-Fi network to communicate directly with your TV.</li>
+      <li>We do not operate external backend servers and never transmit your TV commands, IP addresses, Wi-Fi details, or usage history off your device.</li>
+      <li>CloverPad contains <strong>no ads</strong>, <strong>no analytics SDKs</strong>, and <strong>no third-party trackers</strong>.</li>
+    </ul>
+
+    <h2>2. Local On-Device Storage</h2>
+    <p>
+      To remember your setup between launches, CloverPad stores the following preferences locally on your phone only:
+    </p>
+    <ul>
+      <li>Your selected TV's local Wi-Fi IP address, display name, and pairing credentials (such as your LG webOS client key and pinned local TV TLS certificate fingerprint).</li>
+      <li>Your chosen backlit color theme, brightness, cursor speed, haptic/sound toggles, and quick-launch app shortcuts.</li>
+    </ul>
+    <p>
+      TV pairing credentials and pinned certificate fingerprints are stored strictly on-device and are explicitly excluded from Android cloud backup and device transfer. You can erase all stored data at any time via Android Settings → Apps → CloverPad → Clear Storage.
+    </p>
+
+    <h2>3. Permissions Used</h2>
+    <ul>
+      <li><strong>Network &amp; Wi-Fi Access</strong> (<code>INTERNET</code>, <code>ACCESS_NETWORK_STATE</code>, <code>ACCESS_WIFI_STATE</code>, <code>CHANGE_WIFI_MULTICAST_STATE</code>, <code>ACCESS_LOCAL_NETWORK</code>): Used solely to discover compatible TVs on your local Wi-Fi network (via mDNS/SSDP) and send remote commands directly to your TV's private local IP address.</li>
+      <li><strong>Vibration</strong> (<code>VIBRATE</code>): Used solely to provide optional tactile haptic feedback when pressing remote buttons.</li>
+    </ul>
+    <p>
+      CloverPad does <strong>not</strong> request location (GPS), contacts, camera, microphone, or phone storage permissions.
+    </p>
+
+    <h2>4. Children's Privacy</h2>
+    <p>
+      Because CloverPad does not collect any personal information from anyone, it does not knowingly collect personal information from children under 13.
+    </p>
+
+    <h2>5. Changes to This Policy</h2>
+    <p>
+      If this Privacy Policy is updated in the future, the updated version and effective date will be posted on this page.
+    </p>
+
+    <h2>6. Contact Us</h2>
+    <p>
+      If you have questions or need support with CloverPad, please email us at
+      <a href="mailto:Fourleaftime@gmail.com">Fourleaftime@gmail.com</a>.
+    </p>
+  </main>
+</body>
+</html>
