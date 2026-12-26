@@ -1,8 +1,14 @@
 package com.example.universalremote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -14,6 +20,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -54,12 +66,14 @@ class WifiRemoteTransport(
     override val name: String = "Wi-Fi (LG webOS)"
     override val isAvailable: Boolean = true
 
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val client = buildPinnedLanOkHttpClient()
     private val msgId = AtomicInteger(1)
     private val connectMutex = Mutex()
     private val pointerMutex = Mutex()
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var host: String = initialHost.ifBlank { prefs.getString(KEY_SAVED_HOST, "") ?: "" }
         set(value) {
@@ -89,7 +103,7 @@ class WifiRemoteTransport(
     private var registerDeferred: CompletableDeferred<Boolean>? = null
     private var pairingStageDeferred: CompletableDeferred<WebOsPairingPromptMode>? = null
 
-    fun setTvTarget(ip: String, name: String? = null): Result<Unit> {
+    fun setTvTarget(ip: String, name: String? = null, mac: String? = null): Result<Unit> {
         val cleaned = ip.trim()
         if (!isPrivateLanIp(cleaned)) {
             return Result.failure(IllegalArgumentException("Please enter a valid local Wi-Fi IP (e.g. 192.168.x.x)"))
@@ -98,12 +112,35 @@ class WifiRemoteTransport(
         val resolvedName = name?.trim().orEmpty().ifBlank { "LG webOS TV" }
         tvName = resolvedName
         prefs.edit().putString(KEY_SAVED_TV_NAME, resolvedName).apply()
+        normalizeMac(mac)?.let { validMac ->
+            saveMacAddresses(cleaned, listOf(validMac) + getSavedMacs(cleaned))
+        }
         return Result.success(Unit)
     }
 
     fun isPaired(targetIp: String = host): Boolean {
         val cleaned = targetIp.trim()
         return cleaned.isNotEmpty() && !prefs.getString("client_key_$cleaned", null).isNullOrBlank()
+    }
+
+    fun getSavedMacs(targetIp: String = host): List<String> {
+        val cleaned = targetIp.trim()
+        if (cleaned.isEmpty()) return emptyList()
+        val raw = prefs.getString("tv_macs_$cleaned", "").orEmpty()
+        return raw.split(',')
+            .mapNotNull { normalizeMac(it) }
+            .distinct()
+    }
+
+    fun setManualMac(mac: String, targetIp: String = host): Result<Unit> {
+        val cleanedIp = targetIp.trim()
+        if (cleanedIp.isEmpty()) {
+            return Result.failure(IllegalStateException("Connect to a TV first"))
+        }
+        val normalized = normalizeMac(mac)
+            ?: return Result.failure(IllegalArgumentException("Enter a valid MAC address (e.g. AA:BB:CC:DD:EE:FF)"))
+        saveMacAddresses(cleanedIp, listOf(normalized) + getSavedMacs(cleanedIp))
+        return Result.success(Unit)
     }
 
     /**
@@ -114,11 +151,16 @@ class WifiRemoteTransport(
     suspend fun startPinPairing(targetIp: String = host): Result<WebOsPairingPromptMode> = withContext(Dispatchers.IO) {
         try {
             val mode = openWebOsRegistration(targetIp.trim(), pairingType = "PIN")
+            if (mode == WebOsPairingPromptMode.ALREADY_PAIRED) {
+                bgScope.launch { fetchAndCacheMacAddresses(targetIp.trim()) }
+            }
             Result.success(mode)
         } catch (_: Exception) {
-            // Fallback for older webOS TVs that reject pairingType = "PIN"
             try {
                 val fallbackMode = openWebOsRegistration(targetIp.trim(), pairingType = "PROMPT")
+                if (fallbackMode == WebOsPairingPromptMode.ALREADY_PAIRED) {
+                    bgScope.launch { fetchAndCacheMacAddresses(targetIp.trim()) }
+                }
                 Result.success(fallbackMode)
             } catch (fallbackErr: Exception) {
                 closeConnections()
@@ -146,6 +188,7 @@ class WifiRemoteTransport(
             if (!isRegistered) {
                 throw IllegalStateException("TV did not complete registration. Check the PIN and try again.")
             }
+            bgScope.launch { fetchAndCacheMacAddresses(host) }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -163,6 +206,7 @@ class WifiRemoteTransport(
                     registerDeferred?.await()
                 }
             }
+            bgScope.launch { fetchAndCacheMacAddresses(targetIp.trim()) }
             Result.success(Unit)
         } catch (e: Exception) {
             closeConnections()
@@ -176,18 +220,77 @@ class WifiRemoteTransport(
         }
     }
 
-    override suspend fun sendCommand(command: RemoteCommand): Result<Unit> = withContext(Dispatchers.IO) {
+    /**
+     * Sends Wake-on-LAN (WoL) 102-byte Magic Packets over UDP ports 9 & 7
+     * to turn a sleeping LG webOS TV back on.
+     */
+    suspend fun wakeTv(targetIp: String = host): Result<Unit> = withContext(Dispatchers.IO) {
+        val ip = targetIp.trim()
+        if (ip.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("No TV selected. Tap the top bar to scan."))
+        }
+        if (!isPrivateLanIp(ip)) {
+            return@withContext Result.failure(SecurityException("Blocked non-local IP address: $ip"))
+        }
+        val macs = getSavedMacs(ip)
+        if (macs.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("TV is off and no MAC address is saved yet. Turn TV on once while connected, or add its MAC in Settings.")
+            )
+        }
+
         try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val wifiNetwork = cm.activeNetwork?.takeIf { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+            val subnetBroadcast = "${ip.substringBeforeLast('.')}.255"
+            val destinations = listOfNotNull(
+                runCatching { InetAddress.getByName(subnetBroadcast) }.getOrNull(),
+                runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull(),
+                runCatching { InetAddress.getByName(ip) }.getOrNull()
+            )
+            val ports = listOf(9, 7)
+
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                wifiNetwork?.bindSocket(socket)
+
+                repeat(3) { attempt ->
+                    for (mac in macs) {
+                        val packetBytes = buildWolMagicPacket(mac) ?: continue
+                        for (dest in destinations) {
+                            for (wolPort in ports) {
+                                runCatching {
+                                    socket.send(DatagramPacket(packetBytes, packetBytes.size, dest, wolPort))
+                                }
+                            }
+                        }
+                    }
+                    if (attempt < 2) delay(150)
+                }
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun sendCommand(command: RemoteCommand): Result<Unit> = withContext(Dispatchers.IO) {
+        if (command == RemoteCommand.POWER) {
+            return@withContext handlePowerToggle()
+        }
+        executeWithReconnectRetry {
             ensureConnected()
             when (command) {
-                RemoteCommand.POWER -> sendSsap("ssap://system/turnOff")
-                RemoteCommand.VOLUME_UP -> sendSsap("ssap://audio/volumeUp")
-                RemoteCommand.VOLUME_DOWN -> sendSsap("ssap://audio/volumeDown")
+                RemoteCommand.POWER -> Unit
+                RemoteCommand.VOLUME_UP -> sendSsapOrThrow("ssap://audio/volumeUp")
+                RemoteCommand.VOLUME_DOWN -> sendSsapOrThrow("ssap://audio/volumeDown")
                 RemoteCommand.MUTE -> sendPointerButton("MUTE")
                 RemoteCommand.HOME -> sendPointerButton("HOME")
                 RemoteCommand.BACK -> sendPointerButton("BACK")
                 RemoteCommand.MENU -> sendPointerButton("MENU")
-                RemoteCommand.INPUT -> sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.homeconnect"))
+                RemoteCommand.INPUT -> sendSsapOrThrow("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.homeconnect"))
                 RemoteCommand.UP -> sendPointerButton("UP")
                 RemoteCommand.DOWN -> sendPointerButton("DOWN")
                 RemoteCommand.LEFT -> sendPointerButton("LEFT")
@@ -201,9 +304,83 @@ class WifiRemoteTransport(
                 RemoteCommand.REWIND -> sendPointerButton("REWIND")
                 RemoteCommand.FAST_FORWARD -> sendPointerButton("FASTFORWARD")
             }
+        }
+    }
+
+    /**
+     * Smart Power toggle:
+     * - If TV port 3001 is unreachable: TV is in standby -> sends Wake-on-LAN Magic Packets!
+     * - If TV port 3001 IS reachable: checks getPowerState (handles Quick Start+ / Always Ready standby).
+     *   - If screen is off / standby: wakes via turnOnScreen + Wake-on-LAN.
+     *   - If TV is active: caches its MAC (via SSDP WAKEUP + SSAP) first, then sends turnOff & closes sockets.
+     */
+    private suspend fun handlePowerToggle(): Result<Unit> {
+        val targetIp = host.trim()
+        if (targetIp.isEmpty()) {
+            return Result.failure(IllegalStateException("No TV connected. Tap the top bar to scan your Wi-Fi."))
+        }
+        if (!isPrivateLanIp(targetIp)) {
+            return Result.failure(SecurityException("Blocked non-local IP address: $targetIp"))
+        }
+
+        val reachable = isTvPortReachable(targetIp, port, timeoutMs = 700)
+        if (!reachable) {
+            closeConnections()
+            return wakeTv(targetIp)
+        }
+
+        return try {
+            ensureConnected()
+            // Capture MAC address before powering off so Wake-on-LAN works right away!
+            if (getSavedMacs(targetIp).isEmpty()) {
+                fetchAndCacheMacAddresses(targetIp)
+            }
+
+            // On LG webOS with Quick Start+ / Always Ready, port 3001 can remain open while screen is off.
+            val powerState = runCatching {
+                sendSsapRequest("ssap://com.webos.service.tvpower/power/getPowerState")
+                    .optString("state")
+                    .lowercase()
+            }.getOrDefault("")
+
+            if (powerState.contains("screen off") || powerState.contains("standby") || powerState.contains("suspend")) {
+                runCatching {
+                    sendSsapRequest("ssap://com.webos.service.tvpower/power/turnOnScreen")
+                }
+                if (getSavedMacs(targetIp).isNotEmpty()) {
+                    wakeTv(targetIp)
+                }
+                return Result.success(Unit)
+            }
+
+            sendSsapOrThrow("ssap://system/turnOff")
+            delay(180)
+            closeConnections()
             Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (_: Exception) {
+            closeConnections()
+            if (getSavedMacs(targetIp).isNotEmpty()) {
+                wakeTv(targetIp)
+            } else {
+                Result.failure(IllegalStateException("TV is off and no MAC address was found. Turn TV on once, or enter its MAC in Settings."))
+            }
+        }
+    }
+
+    private suspend fun executeWithReconnectRetry(action: suspend () -> Unit): Result<Unit> {
+        return try {
+            action()
+            Result.success(Unit)
+        } catch (firstErr: Exception) {
+            // Stale socket after TV power cycle/sleep — reset and retry once cleanly
+            closeConnections()
+            try {
+                action()
+                Result.success(Unit)
+            } catch (retryErr: Exception) {
+                closeConnections()
+                Result.failure(retryErr)
+            }
         }
     }
 
@@ -212,12 +389,17 @@ class WifiRemoteTransport(
         try {
             val fastSocket = pointerSocket
             if (fastSocket != null && connectedHost == host && isRegistered) {
-                fastSocket.send("type:move\ndx:$dx\ndy:$dy\ndown:0\n\n")
-                return@withContext Result.success(Unit)
+                if (fastSocket.send("type:move\ndx:$dx\ndy:$dy\ndown:0\n\n")) {
+                    return@withContext Result.success(Unit)
+                }
+                pointerSocket = null
             }
             ensureConnected()
             ensurePointerConnected()
-            pointerSocket?.send("type:move\ndx:$dx\ndy:$dy\ndown:0\n\n")
+            if (pointerSocket?.send("type:move\ndx:$dx\ndy:$dy\ndown:0\n\n") != true) {
+                closeConnections()
+                throw IllegalStateException("Pointer socket closed")
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -225,25 +407,23 @@ class WifiRemoteTransport(
     }
 
     suspend fun clickCursor(): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             ensurePointerConnected()
-            pointerSocket?.send("type:click\n\n")
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            if (pointerSocket?.send("type:click\n\n") != true) {
+                throw IllegalStateException("Pointer socket closed")
+            }
         }
     }
 
     suspend fun scrollCursor(dx: Int, dy: Int): Result<Unit> = withContext(Dispatchers.IO) {
         if (dx == 0 && dy == 0) return@withContext Result.success(Unit)
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             ensurePointerConnected()
-            pointerSocket?.send("type:scroll\ndx:$dx\ndy:$dy\n\n")
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            if (pointerSocket?.send("type:scroll\ndx:$dx\ndy:$dy\n\n") != true) {
+                throw IllegalStateException("Pointer socket closed")
+            }
         }
     }
 
@@ -265,20 +445,18 @@ class WifiRemoteTransport(
             }
             Result.success(apps.sortedBy { it.title.lowercase() })
         } catch (e: Exception) {
+            closeConnections()
             Result.failure(e)
         }
     }
 
     suspend fun launchApp(appId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             sendSsapRequest(
                 "ssap://system.launcher/launch",
                 JSONObject().put("id", appId)
             )
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
@@ -300,12 +478,13 @@ class WifiRemoteTransport(
             }
             Result.success(inputs)
         } catch (e: Exception) {
+            closeConnections()
             Result.failure(e)
         }
     }
 
     suspend fun switchInput(inputId: String, fallbackAppId: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             try {
                 sendSsapRequest("ssap://tv/switchInput", JSONObject().put("inputId", inputId))
@@ -316,9 +495,6 @@ class WifiRemoteTransport(
                     throw e
                 }
             }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
@@ -335,37 +511,161 @@ class WifiRemoteTransport(
     }
 
     suspend fun sendText(text: String): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             val payload = JSONObject()
                 .put("text", text)
                 .put("replace", 0)
-            sendSsap("ssap://com.webos.service.ime/insertText", payload)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            sendSsapOrThrow("ssap://com.webos.service.ime/insertText", payload)
         }
     }
 
     suspend fun sendBackspace(count: Int = 1): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
             val payload = JSONObject().put("count", count)
-            sendSsap("ssap://com.webos.service.ime/deleteCharacters", payload)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            sendSsapOrThrow("ssap://com.webos.service.ime/deleteCharacters", payload)
         }
     }
 
     suspend fun sendEnterKey(): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        executeWithReconnectRetry {
             ensureConnected()
-            sendSsap("ssap://com.webos.service.ime/sendEnterKey")
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            sendSsapOrThrow("ssap://com.webos.service.ime/sendEnterKey")
         }
+    }
+
+    private suspend fun fetchAndCacheMacAddresses(targetIp: String) {
+        if (targetIp.isBlank()) return
+        val discovered = LinkedHashSet<String>()
+        discovered.addAll(getSavedMacs(targetIp))
+
+        // 1. Unicast SSDP DIAL query directly to TV:1900 -> extracts "WAKEUP: MAC=xx:xx:xx:xx:xx:xx"
+        // Works on all Android versions (9-17) without requiring extra webOS pairing permissions!
+        queryMacViaUnicastSsdp(targetIp)?.let { discovered.add(it) }
+
+        // 2. LG webOS getCurrentSWInformation -> device_id is often the TV's MAC address
+        runCatching {
+            val swInfo = sendSsapRequest("ssap://com.webos.service.update/getCurrentSWInformation")
+            normalizeMac(swInfo.optString("device_id"))?.let { discovered.add(it) }
+        }
+
+        // 3. LG webOS connectionmanager/getstatus -> wired & wifi MAC addresses (if exposed)
+        runCatching {
+            val netStatus = sendSsapRequest("ssap://com.webos.service.connectionmanager/getstatus")
+            normalizeMac(netStatus.optJSONObject("wifi")?.optString("macAddress"))?.let { discovered.add(it) }
+            normalizeMac(netStatus.optJSONObject("wired")?.optString("macAddress"))?.let { discovered.add(it) }
+        }
+
+        // 4. Fallback: /proc/net/arp (works on Android 9/10 devices)
+        runCatching {
+            val arpFile = File("/proc/net/arp")
+            if (arpFile.exists() && arpFile.canRead()) {
+                arpFile.readLines().forEach { line ->
+                    val cols = line.trim().split(Regex("\\s+"))
+                    if (cols.size >= 4 && cols[0] == targetIp) {
+                        normalizeMac(cols[3])?.let { discovered.add(it) }
+                    }
+                }
+            }
+        }
+
+        if (discovered.isNotEmpty()) {
+            saveMacAddresses(targetIp, discovered.toList())
+        }
+    }
+
+    private fun queryMacViaUnicastSsdp(targetIp: String): String? {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val wifiNetwork = cm.activeNetwork?.takeIf { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+            val queries = listOf(
+                buildString {
+                    append("M-SEARCH * HTTP/1.1\r\n")
+                    append("HOST: 239.255.255.250:1900\r\n")
+                    append("MAN: \"ssdp:discover\"\r\n")
+                    append("MX: 1\r\n")
+                    append("ST: urn:dial-multiscreen-org:service:dial:1\r\n")
+                    append("\r\n")
+                }.toByteArray(),
+                buildString {
+                    append("M-SEARCH * HTTP/1.1\r\n")
+                    append("HOST: 239.255.255.250:1900\r\n")
+                    append("MAN: \"ssdp:discover\"\r\n")
+                    append("MX: 1\r\n")
+                    append("ST: urn:lge-com:service:webos-second-screen:1\r\n")
+                    append("\r\n")
+                }.toByteArray()
+            )
+
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 1200
+                wifiNetwork?.bindSocket(socket)
+                val targetAddr = InetAddress.getByName(targetIp)
+                val multicastAddr = InetAddress.getByName("239.255.255.250")
+                queries.forEach { q ->
+                    runCatching { socket.send(DatagramPacket(q, q.size, targetAddr, 1900)) }
+                    runCatching { socket.send(DatagramPacket(q, q.size, multicastAddr, 1900)) }
+                }
+
+                val buffer = ByteArray(4096)
+                val deadline = System.currentTimeMillis() + 1400
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val resp = DatagramPacket(buffer, buffer.size)
+                        socket.receive(resp)
+                        if (resp.address.hostAddress != targetIp) continue
+                        val text = String(resp.data, 0, resp.length)
+                        val mac = extractMacFromSsdp(text)
+                        if (mac != null) return mac
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveMacAddresses(targetIp: String, macs: List<String>) {
+        val cleaned = macs.mapNotNull { normalizeMac(it) }.distinct()
+        if (cleaned.isNotEmpty()) {
+            prefs.edit().putString("tv_macs_$targetIp", cleaned.joinToString(",")).apply()
+        }
+    }
+
+    private fun isTvPortReachable(ip: String, targetPort: Int, timeoutMs: Int): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val wifiNetwork = cm.activeNetwork?.takeIf { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+            Socket().use { socket ->
+                wifiNetwork?.bindSocket(socket)
+                socket.connect(InetSocketAddress(ip, targetPort), timeoutMs)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildWolMagicPacket(mac: String): ByteArray? {
+        val normalized = normalizeMac(mac) ?: return null
+        val macBytes = normalized.split(':').map { it.toInt(16).toByte() }.toByteArray()
+        if (macBytes.size != 6) return null
+        val packet = ByteArray(6 + 16 * 6)
+        for (i in 0 until 6) {
+            packet[i] = 0xFF.toByte()
+        }
+        for (i in 0 until 16) {
+            System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
+        }
+        return packet
     }
 
     private suspend fun openWebOsRegistration(
@@ -438,6 +738,7 @@ class WifiRemoteTransport(
                         isRegistered = true
                         stageDeferred.complete(WebOsPairingPromptMode.ALREADY_PAIRED)
                         regDeferred.complete(true)
+                        bgScope.launch { fetchAndCacheMacAddresses(targetHost) }
                     }
                     "error" -> {
                         val err = IllegalStateException(json.optString("error", "LG TV rejected pairing"))
@@ -449,6 +750,9 @@ class WifiRemoteTransport(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 isRegistered = false
+                if (this@WifiRemoteTransport.webSocket === webSocket) {
+                    this@WifiRemoteTransport.webSocket = null
+                }
                 stageDeferred.completeExceptionally(t)
                 regDeferred.completeExceptionally(t)
                 failAllPending(t)
@@ -456,6 +760,9 @@ class WifiRemoteTransport(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 isRegistered = false
+                if (this@WifiRemoteTransport.webSocket === webSocket) {
+                    this@WifiRemoteTransport.webSocket = null
+                }
                 val err = IllegalStateException("Connection closed: $reason")
                 stageDeferred.completeExceptionally(err)
                 regDeferred.completeExceptionally(err)
@@ -496,7 +803,10 @@ class WifiRemoteTransport(
                 "CONTROL_MOUSE_AND_KEYBOARD",
                 "CONTROL_CHANNEL",
                 "READ_INSTALLED_APPS",
-                "READ_INPUT_DEVICE_LIST"
+                "READ_INPUT_DEVICE_LIST",
+                "READ_NETWORK_STATE",
+                "READ_UPDATE_INFO",
+                "READ_POWER_STATE"
             )
         )
         val manifest = JSONObject()
@@ -520,7 +830,7 @@ class WifiRemoteTransport(
         ws.send(register.toString())
     }
 
-    private fun sendSsap(uri: String, payload: JSONObject? = null) {
+    private fun sendSsapOrThrow(uri: String, payload: JSONObject? = null) {
         val msg = JSONObject()
             .put("id", "cmd_${msgId.getAndIncrement()}")
             .put("type", "request")
@@ -528,7 +838,10 @@ class WifiRemoteTransport(
         if (payload != null) {
             msg.put("payload", payload)
         }
-        webSocket?.send(msg.toString())
+        val sent = webSocket?.send(msg.toString()) == true
+        if (!sent) {
+            throw IllegalStateException("TV connection lost")
+        }
     }
 
     private suspend fun sendSsapRequest(uri: String, payload: JSONObject? = null): JSONObject {
@@ -583,12 +896,12 @@ class WifiRemoteTransport(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                pointerSocket = null
+                if (pointerSocket === webSocket) pointerSocket = null
                 openDeferred.completeExceptionally(t)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                pointerSocket = null
+                if (pointerSocket === webSocket) pointerSocket = null
             }
         })
         withTimeout(5_000) { openDeferred.await() }
@@ -596,7 +909,11 @@ class WifiRemoteTransport(
 
     private suspend fun sendPointerButton(buttonName: String) {
         ensurePointerConnected()
-        pointerSocket?.send("type:button\nname:$buttonName\n\n")
+        val sent = pointerSocket?.send("type:button\nname:$buttonName\n\n") == true
+        if (!sent) {
+            pointerSocket = null
+            throw IllegalStateException("Pointer socket disconnected")
+        }
     }
 
     private fun failAllPending(t: Throwable) {
@@ -668,8 +985,9 @@ class WifiRemoteTransport(
                 val expectedHost = connectedHost ?: host
                 hostname == expectedHost && isPrivateLanIp(hostname)
             }
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
             .build()
     }
 
@@ -682,6 +1000,24 @@ class WifiRemoteTransport(
         private const val PREFS_NAME = "lg_webos_prefs"
         private const val KEY_SAVED_HOST = "saved_tv_host"
         private const val KEY_SAVED_TV_NAME = "saved_tv_name"
+
+        private val SSDP_WAKEUP_MAC_REGEX = Regex(
+            """(?:WAKEUP\s*:.*?MAC\s*=|MAC\s*=)\s*([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun extractMacFromSsdp(ssdpResponse: String): String? {
+            val match = SSDP_WAKEUP_MAC_REGEX.find(ssdpResponse) ?: return null
+            return normalizeMac(match.groupValues.getOrNull(1))
+        }
+
+        fun normalizeMac(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val hex = raw.trim().uppercase().replace(":", "").replace("-", "").replace(".", "")
+            if (hex.length != 12 || hex.any { it !in '0'..'9' && it !in 'A'..'F' }) return null
+            if (hex == "000000000000" || hex == "FFFFFFFFFFFF") return null
+            return hex.chunked(2).joinToString(":")
+        }
 
         fun isPrivateLanIp(ip: String): Boolean {
             val parts = ip.trim().split('.')

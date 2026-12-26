@@ -458,7 +458,7 @@ fun RemoteScreen(
         }
     }
 
-    fun selectTvDevice(ip: String, name: String, platform: TvPlatform) {
+    fun selectTvDevice(ip: String, name: String, platform: TvPlatform, mac: String? = null) {
         activePlatform = platform
         themePrefs.edit().putString("active_platform", platform.name).apply()
         tvIp = ip
@@ -466,7 +466,7 @@ fun RemoteScreen(
         when (platform) {
             TvPlatform.WEBOS -> {
                 webOsTransport?.let { webos ->
-                    webos.setTvTarget(ip, name)
+                    webos.setTvTarget(ip, name, mac)
                     activeTransport = webos
                     if (!webos.isPaired(ip)) {
                         beginWebOsPairing(ip, name)
@@ -498,9 +498,15 @@ fun RemoteScreen(
         }
         performButtonFeedback(kind)
         scope.launch {
-            statusText = "Sending $cmd..."
+            statusText = if (cmd == RemoteCommand.POWER) "Toggling TV power..." else "Sending $cmd..."
             activeTransport.sendCommand(cmd)
-                .onSuccess { statusText = "Sent $cmd via ${activeTransport.name}" }
+                .onSuccess {
+                    statusText = if (cmd == RemoteCommand.POWER) {
+                        "Power signal sent to ${tvName.ifBlank { "TV" }}"
+                    } else {
+                        "Sent $cmd via ${activeTransport.name}"
+                    }
+                }
                 .onFailure { statusText = "Error: ${it.message}" }
         }
     }
@@ -1459,6 +1465,68 @@ fun RemoteScreen(
 
                     HorizontalDivider(color = BorderSubtle)
 
+                    if (activeTransport is WifiRemoteTransport && tvIp.isNotBlank()) {
+                        val savedMac = remember(showSettingsDialog, tvIp) {
+                            webOsTransport?.getSavedMacs(tvIp)?.firstOrNull() ?: ""
+                        }
+                        var macInput by remember(savedMac) { mutableStateOf(savedMac) }
+                        var macError by remember { mutableStateOf<String?>(null) }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Wake-on-LAN MAC (Power On)",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (savedMac.isNotBlank()) {
+                                    "Auto-detected from TV ($savedMac)"
+                                } else {
+                                    "Auto-detected once connected, or enter manually"
+                                },
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = macInput,
+                                    onValueChange = {
+                                        macInput = it.uppercase()
+                                        macError = null
+                                    },
+                                    label = { Text("AA:BB:CC:DD:EE:FF") },
+                                    singleLine = true,
+                                    isError = macError != null,
+                                    colors = darkTextFieldColors(activeAccent),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        webOsTransport?.setManualMac(macInput, tvIp)
+                                            ?.onSuccess {
+                                                statusText = "Saved Wake-on-LAN MAC"
+                                                macError = null
+                                            }
+                                            ?.onFailure { err ->
+                                                macError = err.message
+                                            }
+                                    }
+                                ) {
+                                    Text("Save", color = activeAccent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (macError != null) {
+                                Text(macError ?: "", color = Color(0xFFF87171), fontSize = 11.sp)
+                            }
+                        }
+
+                        HorizontalDivider(color = BorderSubtle)
+                    }
+
                     OutlinedButton(
                         onClick = {
                             showSettingsDialog = false
@@ -1636,6 +1704,7 @@ fun RemoteScreen(
                     )
                     Text(
                         text = "• On your LG TV, enable: Settings → General → Devices → External Devices → LG Connect Apps.\n" +
+                            "• To power your LG TV back ON over Wi-Fi, enable: TV On With Mobile → Turn On via Wi-Fi (CloverPad auto-saves your TV's Wake-on-LAN MAC address once connected).\n" +
                             "• Remote-free pairing: CloverPad automatically requests an 8-digit on-screen PIN so you can pair directly from your phone without a physical LG remote.\n" +
                             "• Older LG TV showing a Yes/No prompt instead? Plug in any standard USB mouse to click Yes once, or use the small physical joystick button hidden under the LG logo on the bottom bezel of your TV.\n" +
                             "• If Apps or Inputs don't load, tap Settings → Re-pair TV to refresh permissions.",
@@ -2040,6 +2109,7 @@ fun RemoteScreen(
                         onValueChange = { appSearchQuery = it },
                         label = { Text("Search apps") },
                         singleLine = true,
+                        colors = darkTextFieldColors(activeAccent),
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -2507,6 +2577,7 @@ fun RemoteScreen(
                     onValueChange = { tvTextInput = it },
                     label = { Text("Search / text") },
                     singleLine = true,
+                    colors = darkTextFieldColors(activeAccent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitTvText() })
                 )
@@ -2586,7 +2657,7 @@ fun RemoteScreen(
                                         .fillMaxWidth()
                                         .clickable {
                                             showTvScanDialog = false
-                                            selectTvDevice(device.ip, device.name, device.platform)
+                                            selectTvDevice(device.ip, device.name, device.platform, device.mac)
                                         }
                                 ) {
                                     Row(
@@ -2671,6 +2742,7 @@ fun RemoteScreen(
                         singleLine = true,
                         isError = manualIpError != null,
                         supportingText = manualIpError?.let { err -> { Text(err) } },
+                        colors = darkTextFieldColors(activeAccent),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -2749,6 +2821,7 @@ fun RemoteScreen(
                             singleLine = true,
                             isError = atvPinError != null,
                             supportingText = atvPinError?.let { err -> { Text(err) } },
+                            colors = darkTextFieldColors(activeAccent),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -2858,6 +2931,7 @@ fun RemoteScreen(
                             singleLine = true,
                             isError = webOsPinError != null,
                             supportingText = webOsPinError?.let { err -> { Text(err) } },
+                            colors = darkTextFieldColors(activeAccent),
                             modifier = Modifier.fillMaxWidth()
                         )
                         TextButton(
@@ -2924,6 +2998,23 @@ fun RemoteScreen(
         )
     }
 }
+
+@Composable
+private fun darkTextFieldColors(accent: Color) = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = TextPrimary,
+    unfocusedTextColor = TextPrimary,
+    cursorColor = accent,
+    focusedBorderColor = accent,
+    unfocusedBorderColor = BorderSubtle,
+    focusedLabelColor = accent,
+    unfocusedLabelColor = TextMuted,
+    focusedPlaceholderColor = TextMuted,
+    unfocusedPlaceholderColor = TextMuted,
+    focusedContainerColor = BgDark,
+    unfocusedContainerColor = BgDark,
+    errorTextColor = TextPrimary,
+    errorSupportingTextColor = Color(0xFFF87171)
+)
 
 @Composable
 private fun TouchpadSurface(

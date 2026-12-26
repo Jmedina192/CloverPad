@@ -231,35 +231,43 @@ class AndroidTvRemoteTransport(
     }
 
     override suspend fun sendCommand(command: RemoteCommand): Result<Unit> = withContext(Dispatchers.IO) {
+        val keyCode = when (command) {
+            RemoteCommand.POWER -> 26         // KEYCODE_POWER
+            RemoteCommand.UP -> 19            // KEYCODE_DPAD_UP
+            RemoteCommand.DOWN -> 20          // KEYCODE_DPAD_DOWN
+            RemoteCommand.LEFT -> 21          // KEYCODE_DPAD_LEFT
+            RemoteCommand.RIGHT -> 22         // KEYCODE_DPAD_RIGHT
+            RemoteCommand.OK -> 23            // KEYCODE_DPAD_CENTER
+            RemoteCommand.BACK -> 4           // KEYCODE_BACK
+            RemoteCommand.HOME -> 3           // KEYCODE_HOME
+            RemoteCommand.MENU -> 82          // KEYCODE_MENU
+            RemoteCommand.INPUT -> 178        // KEYCODE_TV_INPUT
+            RemoteCommand.VOLUME_UP -> 24     // KEYCODE_VOLUME_UP
+            RemoteCommand.VOLUME_DOWN -> 25   // KEYCODE_VOLUME_DOWN
+            RemoteCommand.MUTE -> 164         // KEYCODE_VOLUME_MUTE
+            RemoteCommand.CHANNEL_UP -> 166   // KEYCODE_CHANNEL_UP
+            RemoteCommand.CHANNEL_DOWN -> 167 // KEYCODE_CHANNEL_DOWN
+            RemoteCommand.PLAY_PAUSE -> 85    // KEYCODE_MEDIA_PLAY_PAUSE
+            RemoteCommand.PLAY -> 126         // KEYCODE_MEDIA_PLAY
+            RemoteCommand.PAUSE -> 127        // KEYCODE_MEDIA_PAUSE
+            RemoteCommand.REWIND -> 89        // KEYCODE_MEDIA_REWIND
+            RemoteCommand.FAST_FORWARD -> 90  // KEYCODE_MEDIA_FAST_FORWARD
+        }
         try {
             ensureRemoteConnected()
-            val keyCode = when (command) {
-                RemoteCommand.POWER -> 26         // KEYCODE_POWER
-                RemoteCommand.UP -> 19            // KEYCODE_DPAD_UP
-                RemoteCommand.DOWN -> 20          // KEYCODE_DPAD_DOWN
-                RemoteCommand.LEFT -> 21          // KEYCODE_DPAD_LEFT
-                RemoteCommand.RIGHT -> 22         // KEYCODE_DPAD_RIGHT
-                RemoteCommand.OK -> 23            // KEYCODE_DPAD_CENTER
-                RemoteCommand.BACK -> 4           // KEYCODE_BACK
-                RemoteCommand.HOME -> 3           // KEYCODE_HOME
-                RemoteCommand.MENU -> 82          // KEYCODE_MENU
-                RemoteCommand.INPUT -> 178        // KEYCODE_TV_INPUT
-                RemoteCommand.VOLUME_UP -> 24     // KEYCODE_VOLUME_UP
-                RemoteCommand.VOLUME_DOWN -> 25   // KEYCODE_VOLUME_DOWN
-                RemoteCommand.MUTE -> 164         // KEYCODE_VOLUME_MUTE
-                RemoteCommand.CHANNEL_UP -> 166   // KEYCODE_CHANNEL_UP
-                RemoteCommand.CHANNEL_DOWN -> 167 // KEYCODE_CHANNEL_DOWN
-                RemoteCommand.PLAY_PAUSE -> 85    // KEYCODE_MEDIA_PLAY_PAUSE
-                RemoteCommand.PLAY -> 126         // KEYCODE_MEDIA_PLAY
-                RemoteCommand.PAUSE -> 127        // KEYCODE_MEDIA_PAUSE
-                RemoteCommand.REWIND -> 89        // KEYCODE_MEDIA_REWIND
-                RemoteCommand.FAST_FORWARD -> 90  // KEYCODE_MEDIA_FAST_FORWARD
-            }
             sendKeyCode(keyCode)
             Result.success(Unit)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
+            // Reconnect once automatically if the socket closed while the Android TV was sleeping
             closeRemoteConnection()
-            Result.failure(e)
+            try {
+                ensureRemoteConnected()
+                sendKeyCode(keyCode)
+                Result.success(Unit)
+            } catch (retryErr: Exception) {
+                closeRemoteConnection()
+                Result.failure(retryErr)
+            }
         }
     }
 

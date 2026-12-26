@@ -34,7 +34,8 @@ enum class TvPlatform(val displayName: String) {
 data class DiscoveredDevice(
     val name: String,
     val ip: String,
-    val platform: TvPlatform
+    val platform: TvPlatform,
+    val mac: String? = null
 )
 
 object NetworkScanner {
@@ -61,8 +62,8 @@ object NetworkScanner {
             found.compute(device.ip) { _, existing ->
                 when {
                     existing == null -> device
-                    preferExistingName -> existing
-                    else -> device
+                    preferExistingName -> existing.copy(mac = existing.mac ?: device.mac)
+                    else -> device.copy(mac = device.mac ?: existing.mac)
                 }
             }
         }
@@ -224,14 +225,24 @@ object NetworkScanner {
             acquire()
         }
         try {
-            val mSearch = buildString {
-                append("M-SEARCH * HTTP/1.1\r\n")
-                append("HOST: 239.255.255.250:1900\r\n")
-                append("MAN: \"ssdp:discover\"\r\n")
-                append("MX: 2\r\n")
-                append("ST: ssdp:all\r\n")
-                append("\r\n")
-            }.toByteArray()
+            val queries = listOf(
+                buildString {
+                    append("M-SEARCH * HTTP/1.1\r\n")
+                    append("HOST: 239.255.255.250:1900\r\n")
+                    append("MAN: \"ssdp:discover\"\r\n")
+                    append("MX: 2\r\n")
+                    append("ST: urn:dial-multiscreen-org:service:dial:1\r\n")
+                    append("\r\n")
+                }.toByteArray(),
+                buildString {
+                    append("M-SEARCH * HTTP/1.1\r\n")
+                    append("HOST: 239.255.255.250:1900\r\n")
+                    append("MAN: \"ssdp:discover\"\r\n")
+                    append("MX: 2\r\n")
+                    append("ST: ssdp:all\r\n")
+                    append("\r\n")
+                }.toByteArray()
+            )
 
             MulticastSocket().use { socket ->
                 socket.reuseAddress = true
@@ -244,8 +255,9 @@ object NetworkScanner {
                 }
 
                 val group = InetAddress.getByName("239.255.255.250")
-                val packet = DatagramPacket(mSearch, mSearch.size, group, 1900)
-                socket.send(packet)
+                queries.forEach { queryBytes ->
+                    socket.send(DatagramPacket(queryBytes, queryBytes.size, group, 1900))
+                }
 
                 val buffer = ByteArray(4096)
                 val endTime = System.currentTimeMillis() + 2300
@@ -257,8 +269,11 @@ object NetworkScanner {
                         val ip = responsePacket.address.hostAddress ?: continue
                         if (!WifiRemoteTransport.isPrivateLanIp(ip)) continue
                         val lower = response.lowercase()
-                        if (lower.contains("webos") || lower.contains("lge") || lower.contains("lg smart tv")) {
-                            onFound(DiscoveredDevice("LG webOS TV", ip, TvPlatform.WEBOS))
+                        val wakeupMac = WifiRemoteTransport.extractMacFromSsdp(response)
+                        if (lower.contains("webos") || lower.contains("lge") || lower.contains("lg smart tv") || wakeupMac != null) {
+                            if (lower.contains("webos") || lower.contains("lge") || lower.contains("lg smart tv")) {
+                                onFound(DiscoveredDevice("LG webOS TV", ip, TvPlatform.WEBOS, mac = wakeupMac))
+                            }
                         }
                     } catch (_: SocketTimeoutException) {
                         break
